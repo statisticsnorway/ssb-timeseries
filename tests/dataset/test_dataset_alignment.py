@@ -124,6 +124,61 @@ def test_align_series_rejects_invalid_criteria() -> None:
         left.align_series(right, names=["missing"])
 
 
+def test_align_series_validation_rejects_non_dataset_operand() -> None:
+    with pytest.raises(TypeError, match="Dataset operand"):
+        Dataset._validate_series_alignment_criteria(object(), True, False)
+
+
+def test_align_series_rejects_string_and_duplicate_names() -> None:
+    left = _dataset("left", {"z": 20.0, "a": 6.0}, {})
+    right = _dataset("right", {"z": 2.0, "a": 3.0}, {})
+
+    with pytest.raises(TypeError, match="bool or a sequence"):
+        left.align_series(right, names="a")
+    with pytest.raises(ValueError, match="duplicates"):
+        left.align_series(right, names=["a", "a"])
+
+
+def test_align_series_by_name_sequence_selects_requested_subset() -> None:
+    left = _dataset("left", {"z": 20.0, "a": 6.0}, {}, ["z", "a"])
+    right = _dataset("right", {"z": 2.0, "a": 3.0, "m": 4.0}, {}, ["a", "m", "z"])
+
+    aligned = left.align_series(right, names=["a"])
+
+    assert nw.from_native(aligned.data).columns == ["valid_at", "a"]
+    assert list(aligned.tags["series"]) == ["a"]
+    assert _values(aligned) == {"a": 6.0}
+
+
+def test_align_series_rejects_names_missing_in_source() -> None:
+    left = _dataset("left", {"a": 1.0}, {})
+    right = _dataset("right", {"a": 2.0, "m": 3.0}, {})
+
+    with pytest.raises(ValueError, match="source dataset"):
+        left.align_series(right, names=["m"])
+
+
+def test_align_series_rejects_unmatched_source_series() -> None:
+    source = _dataset(
+        "source",
+        {"s1": 1.0, "s_extra": 9.0},
+        {"s1": {"kind": "x"}, "s_extra": {"kind": "z"}},
+    )
+    target = _dataset("target", {"t1": 2.0}, {"t1": {"kind": "x"}})
+
+    with pytest.raises(ValueError, match="no target match"):
+        source.align_series(target, tags=True)
+
+
+def test_align_series_rejects_source_series_without_tags() -> None:
+    left = _dataset("left", {"z": 1.0, "a": 2.0}, {})
+    right = _dataset("right", {"z": 3.0, "a": 4.0}, {})
+    left.tags["series"].pop("z")
+
+    with pytest.raises(ValueError, match="Tags missing"):
+        left.align_series(right, names=True)
+
+
 def test_math_warns_when_tag_matches_are_in_different_order() -> None:
     left = _dataset(
         "left",
@@ -186,3 +241,14 @@ def test_math_does_not_warn_when_tag_matches_are_in_same_order() -> None:
         result = left + right
 
     assert _values(result) == {"s_iff": 22.0, "s_hus": 9.0}
+
+
+def test_math_does_not_warn_when_tag_matching_is_unverifiable() -> None:
+    left = _dataset("left", {"a": 1.0}, {})
+    right = _dataset("right", {"b": 2.0}, {})
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", AlignmentWarning)
+        result = left + right
+
+    assert _values(result) == {"a": 3.0}
