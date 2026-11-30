@@ -1492,6 +1492,107 @@ class Dataset:
                 stacklevel=2,
             )
 
+    @staticmethod
+    def _validate_series_alignment_criteria(
+        other: object,
+        names: bool | Sequence[str],
+        tags: bool | Sequence[str],
+    ) -> None:
+        """Validate align_series() criteria and operand type."""
+        if bool(names) == bool(tags):
+            raise ValueError("align_series() requires exactly one of names or tags.")
+        if not isinstance(other, Dataset):
+            raise TypeError("align_series() requires a Dataset operand.")
+
+    def _tags_for_columns(self, columns: list[str]) -> SeriesTags:
+        """Return detached series tags for the named columns."""
+        return {
+            name: deepcopy(self.series_tags[name])
+            for name in columns
+            if name in self.series_tags
+        }
+
+    @staticmethod
+    def _match_series_alignment_by_names(
+        names: bool | Sequence[str],
+        source_columns: list[str],
+        target_columns: list[str],
+    ) -> tuple[dict[str, str], list[str]]:
+        """Build the target-to-source mapping for name-based alignment."""
+        if isinstance(names, bool):
+            requested = list(target_columns)
+        else:
+            if isinstance(names, str):
+                raise TypeError("names must be a bool or a sequence of names.")
+            requested = list(names)
+            if len(set(requested)) != len(requested):
+                raise ValueError("names must not contain duplicates.")
+            unknown_target = [name for name in requested if name not in target_columns]
+            if unknown_target:
+                raise ValueError(
+                    f"Names not found in target dataset: {unknown_target}."
+                )
+        unknown_source = [name for name in requested if name not in source_columns]
+        if unknown_source:
+            raise ValueError(f"Names not found in source dataset: {unknown_source}.")
+        target_order = [name for name in target_columns if name in requested]
+        return {name: name for name in target_order}, target_order
+
+    def _match_series_alignment_by_tags(
+        self,
+        other: Self,
+        tags: bool | Sequence[str],
+        source_columns: list[str],
+        target_columns: list[str],
+    ) -> tuple[dict[str, str], list[str]]:
+        """Build the target-to-source mapping for tag-based alignment."""
+        source_tags = self._tags_for_columns(source_columns)
+        target_tags = other._tags_for_columns(target_columns)
+        explicit_keys = None if isinstance(tags, bool) else list(tags)
+        mapping = meta.match_series_by_tags(
+            source_tags,
+            target_tags,
+            keys=explicit_keys,
+        )
+        target_order = [name for name in target_columns if name in mapping]
+        unused = set(source_columns) - set(mapping.values())
+        if unused:
+            raise ValueError(f"Source series have no target match: {sorted(unused)}.")
+        return mapping, target_order
+
+    def _apply_series_alignment(
+        self,
+        out: Self,
+        mapping: dict[str, str],
+        target_order: list[str],
+    ) -> None:
+        """Apply a target-to-source mapping to a copied Dataset."""
+        source_order = [mapping[name] for name in target_order]
+        missing_tags = [name for name in source_order if name not in out.tags["series"]]
+        if missing_tags:
+            raise ValueError(f"Tags missing for source series: {missing_tags}.")
+
+        date_columns = self._columns(ncs.datetime(), sort=False)
+        expressions = [nw.col(name) for name in date_columns]
+        expressions.extend(
+            nw.col(mapping[target_name]).alias(target_name)
+            for target_name in target_order
+        )
+        out.data = nw.from_native(out.data).select(expressions).to_native()
+
+        reordered = meta.reorder_series_tags(
+            out.tags["series"],
+            source_order,
+            strict=False,
+        )
+        out.tags["series"] = {
+            target_name: {
+                **deepcopy(reordered[mapping[target_name]]),
+                "name": target_name,
+            }
+            for target_name in target_order
+        }
+
     def align_series(
         self,
         other: Self,
@@ -1524,90 +1625,28 @@ class Dataset:
             TypeError: If ``other`` is not a Dataset.
             ValueError: If criteria are missing, ambiguous or incomplete.
         """
-        if bool(names) == bool(tags):
-            raise ValueError("align_series() requires exactly one of names or tags.")
-        if not isinstance(other, Dataset):
-            raise TypeError("align_series() requires a Dataset operand.")
+        self._validate_series_alignment_criteria(other, names, tags)
 
         value_selector = ncs.numeric() | ncs.boolean()
         source_columns = self._columns(value_selector, sort=False)
         target_columns = other._columns(value_selector, sort=False)
 
         if names:
-            if isinstance(names, bool):
-                requested = list(target_columns)
-            else:
-                if isinstance(names, str):
-                    raise TypeError("names must be a bool or a sequence of names.")
-                requested = list(names)
-                if len(set(requested)) != len(requested):
-                    raise ValueError("names must not contain duplicates.")
-                unknown_target = [
-                    name for name in requested if name not in target_columns
-                ]
-                if unknown_target:
-                    raise ValueError(
-                        f"Names not found in target dataset: {unknown_target}."
-                    )
-            unknown_source = [name for name in requested if name not in source_columns]
-            if unknown_source:
-                raise ValueError(
-                    f"Names not found in source dataset: {unknown_source}."
-                )
-            target_order = [name for name in target_columns if name in requested]
-            mapping: dict[str, str] = {name: name for name in target_order}
-        else:
-            source_tags = {
-                name: deepcopy(self.series_tags[name])
-                for name in source_columns
-                if name in self.series_tags
-            }
-            target_tags = {
-                name: deepcopy(other.series_tags[name])
-                for name in target_columns
-                if name in other.series_tags
-            }
-            explicit_keys = None if isinstance(tags, bool) else list(tags)
-            mapping = meta.match_series_by_tags(
-                source_tags,
-                target_tags,
-                keys=explicit_keys,
+            mapping, target_order = self._match_series_alignment_by_names(
+                names,
+                source_columns,
+                target_columns,
             )
-            target_order = [name for name in target_columns if name in mapping]
-            unused = set(source_columns) - set(mapping.values())
-            if unused:
-                raise ValueError(
-                    f"Source series have no target match: {sorted(unused)}."
-                )
+        else:
+            mapping, target_order = self._match_series_alignment_by_tags(
+                other,
+                tags,
+                source_columns,
+                target_columns,
+            )
 
-        source_order = [mapping[name] for name in target_order]
-        if not new_name:
-            new_name = f"{self.name}.aligned_to({other.name})"
-        out = self.copy(new_name)
-
-        missing_tags = [name for name in source_order if name not in out.tags["series"]]
-        if missing_tags:
-            raise ValueError(f"Tags missing for source series: {missing_tags}.")
-
-        date_columns = self._columns(ncs.datetime(), sort=False)
-        expressions = [nw.col(name) for name in date_columns]
-        expressions.extend(
-            nw.col(mapping[target_name]).alias(target_name)
-            for target_name in target_order
-        )
-        out.data = nw.from_native(out.data).select(expressions).to_native()
-
-        reordered = meta.reorder_series_tags(
-            out.tags["series"],
-            source_order,
-            strict=False,
-        )
-        new_series_tags = {}
-        for target_name in target_order:
-            tag = deepcopy(reordered[mapping[target_name]])
-            tag["name"] = target_name
-            new_series_tags[target_name] = tag
-        out.tags["series"] = new_series_tags
+        out = self.copy(new_name or f"{self.name}.aligned_to({other.name})")
+        self._apply_series_alignment(out, mapping, target_order)
         return out
 
     @no_type_check
