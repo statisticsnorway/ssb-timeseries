@@ -219,3 +219,47 @@ def test_series_overlap_ratio_counts_unique_matches() -> None:
 
     assert series_overlap_ratio(source, target) == 0.5
     assert series_overlap_ratio(source, source) == 1.0
+
+
+def test_tag_diff_handles_non_tag_values() -> None:
+    diff = tag_diff({"geo": "NO", "unit": 1}, {"geo": "NO", "unit": "kWh"})
+
+    assert diff.different == {"unit": (1, "kWh")}
+    assert tags_equal({"geo": "NO", "unit": 1}, {"geo": "NO", "unit": 1})
+
+
+def test_match_series_by_tags_rejects_unknown_included_key_with_explicit_keys() -> None:
+    source = {"s": {"kind": "x"}}
+    target = {"t": {"kind": "x"}}
+
+    with pytest.raises(ValueError, match="Unknown tag keys"):
+        match_series_by_tags(source, target, keys=["kind"], include={"typo"})
+
+
+def test_match_series_by_tags_requires_comparison_keys() -> None:
+    source = {"s": {"name": "s"}}
+    target = {"t": {"name": "t"}}
+
+    with pytest.raises(ValueError, match="No tag attributes"):
+        match_series_by_tags(source, target)
+
+
+def test_match_series_by_tags_rejects_one_source_for_multiple_targets() -> None:
+    source = {"s": {"kind": "x"}}
+    target = {"t1": {"kind": "x"}, "t2": {"kind": "x"}}
+
+    with pytest.raises(ValueError, match="multiple target series"):
+        match_series_by_tags(source, target)
+
+
+def test_reorder_series_tags_rejects_duplicate_order() -> None:
+    tags = {"a": {"geo": "NO"}}
+
+    with pytest.raises(ValueError, match="duplicates"):
+        reorder_series_tags(tags, ["a", "a"])
+
+
+def test_series_overlap_ratio_returns_zero_for_empty_target() -> None:
+    source = {"s": {"geo": "NO"}}
+
+    assert series_overlap_ratio(source, {}) == 0.0
