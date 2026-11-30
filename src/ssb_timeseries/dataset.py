@@ -561,8 +561,10 @@ class Dataset:
 
     def _columns(self, selector: ncs.Selector, *, sort: bool = True) -> list[str]:
         """Get column names matching a Narwhals selector."""
-        columns = list(self.nw.select(selector).columns)
-        return sorted(columns) if sort else columns
+        selected = set(self.nw.select(selector).columns)
+        if sort:
+            return sorted(selected)
+        return [name for name in self.nw.columns if name in selected]
 
     @property
     def series(self) -> list[str]:
