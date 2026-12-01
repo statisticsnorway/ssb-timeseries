@@ -25,6 +25,7 @@ import re
 import warnings
 from collections.abc import Iterable
 from collections.abc import Iterator
+from collections.abc import Sequence
 from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
@@ -89,6 +90,18 @@ if TYPE_CHECKING:
 # mypy: disable-error-code="assignment,attr-defined,union-attr,arg-type,call-overload,no-untyped-call,dict-item,no-untyped-def,no-any-return"
 
 
+class AlignmentWarning(UserWarning):
+    """Base warning for potentially ambiguous Dataset alignment."""
+
+
+class SeriesAlignmentWarning(AlignmentWarning):
+    """Warning for potentially ambiguous series alignment."""
+
+
+class TemporalAlignmentWarning(AlignmentWarning):
+    """Warning for potentially ambiguous temporal alignment."""
+
+
 def default_repository() -> str:
     """Check the configuration and get the name of the default repository."""
     repos = Config.active().repositories
@@ -109,6 +122,19 @@ def default_repository() -> str:
             stacklevel=2,
         )
     return candidates[0]
+
+
+def _numeric_array(frame: IntoFrame | Frame, columns: list[str]) -> NDArray:
+    """Return selected series as a NumPy array with booleans represented as floats."""
+    nw_frame = nw.from_native(frame)
+    # Cast booleans to 0/1 floats: native bool-to-NumPy conversion varies by backend.
+    # Decimal dtype promotion is deliberately left to a separate policy.
+    boolean_columns = set(nw_frame.select(ncs.boolean()).columns)
+    expressions = [
+        nw.col(name).cast(nw.Float64) if name in boolean_columns else nw.col(name)
+        for name in columns
+    ]
+    return cast("NDArray", nw_frame.select(expressions).to_numpy())
 
 
 def _identify_data_type(**kwargs: Any) -> SeriesType | None:
@@ -377,7 +403,11 @@ class Dataset:
             data = empty_frame(columns=self.data_type.date_columns)
         else:
             raise ValueError("Unhandled data provided.")
-        return standardize_dates(data)
+        standardized = standardize_dates(data)
+        frame = nw.from_native(standardized)
+        date_columns = frame.select(ncs.by_dtype(nw.Datetime, nw.Date)).columns
+        series_columns = sorted(set(frame.columns) - set(date_columns))
+        return frame.select([*date_columns, *series_columns]).to_native()
 
     def copy(
         self,
@@ -529,6 +559,13 @@ class Dataset:
             case _:
                 return versions
 
+    def _columns(self, selector: ncs.Selector, *, sort: bool = True) -> list[str]:
+        """Get column names matching a Narwhals selector."""
+        selected = set(self.nw.select(selector).columns)
+        if sort:
+            return sorted(selected)
+        return [name for name in self.nw.columns if name in selected]
+
     @property
     def series(self) -> list[str]:
         """Get (sorted) series names, ie. all columns that are not time related.
@@ -542,9 +579,7 @@ class Dataset:
         Ie that `series` yields the same result as one of the specialized functions `numeric_columns` or `boolean_columns`.
         """
         if not is_empty(self.data):
-            dt_expr = ~ncs.by_dtype(nw.Datetime, nw.Date)
-            non_datetime_cols = self.nw.select(dt_expr).columns
-            return sorted(non_datetime_cols)
+            return self._columns(~ncs.by_dtype(nw.Datetime, nw.Date))
         elif self.tags and "series" in self.tags:
             return sorted(self.tags["series"].keys())
         return []
@@ -1329,33 +1364,39 @@ class Dataset:
 
     @property
     def boolean_columns(self) -> list[str]:
-        """Get names of all numeric series columns (ie columns that are not datetime)."""
-        return list(nw.from_native(self.data).select(ncs.boolean()).columns)
+        """Get names of all boolean series columns."""
+        return self._columns(ncs.boolean())
 
     @property
     def datetime_columns(self) -> list[str]:
         """Get names of applicable datetime columns (as_of, valid_at, valid_from, valid_to)."""
-        return list(nw.from_native(self.data).select(ncs.datetime()).columns)
-        # no need to check against column names (for current data type)?
-        # intersect = set(nw.from_native(self.data).columns) & {"valid_at", "valid_from", "valid_to"}
-        # return sorted(list(intersect))
+        return self._columns(ncs.datetime())
 
     @property
     def numeric_columns(self) -> list[str]:
         """Get names of all numeric series columns (ie columns that are not datetime)."""
-        return sorted(nw.from_native(self.data).select(ncs.numeric()).columns)
+        return self._columns(ncs.numeric())
 
     def numeric_array(self, series: str | list[str] = "") -> NDArray:
         """Get the data of numeric series columns in matrix format as a Numpy NDArray.
 
         This will omit datetime columns, hence is convenient for linear algebra operations.
+        Booleans are included and represented as floats for stable NumPy math.
         Optionally, series names can be provided to get a subset of columns.
+        Requested columns are returned in the order supplied; otherwise the frame's current order is used.
         """
-        expr = [ncs.numeric() | ncs.boolean()]
+        # Include booleans as numeric values; other dtype promotions are not decided here.
+        value_columns = self._columns(ncs.numeric() | ncs.boolean(), sort=False)
         if series:
-            expr.append(nw.col(series))
-        np_array = nw.from_native(self.data).select(expr).to_numpy()
-        return cast("NDArray", np_array)
+            columns = [series] if isinstance(series, str) else list(series)
+            invalid = [name for name in columns if name not in value_columns]
+            if invalid:
+                raise ValueError(
+                    f"numeric_array() accepts numeric or boolean series only; invalid columns: {invalid}."
+                )
+        else:
+            columns = value_columns
+        return _numeric_array(self.data, columns)
 
     @property
     def np(self) -> NDArray:
@@ -1407,6 +1448,207 @@ class Dataset:
         """
         return self.nw.to_polars()
 
+    def _warn_if_series_misaligned(
+        self,
+        other: Dataset,
+        left_columns: list[str],
+        right_columns: list[str],
+    ) -> None:
+        """Warn when positional dataset math contradicts a unique tag match."""
+        if set(left_columns) == set(right_columns):
+            if left_columns != right_columns:
+                logger.debug(
+                    "Dataset %s: reordering %s series by name before math.",
+                    self.name,
+                    other.name,
+                )
+            return
+
+        left_tags = {
+            name: deepcopy(self.series_tags[name])
+            for name in left_columns
+            if name in self.series_tags
+        }
+        right_tags = {
+            name: deepcopy(other.series_tags[name])
+            for name in right_columns
+            if name in other.series_tags
+        }
+        if not left_tags or not right_tags:
+            return
+        try:
+            mapping = meta.match_series_by_tags(right_tags, left_tags)
+        except ValueError:
+            return
+        expected = [mapping[name] for name in left_columns if name in mapping]
+        actual = [name for name in right_columns if name in mapping.values()]
+        if expected != actual:
+            warnings.warn(
+                "Dataset operands have different series names and matching tags "
+                "occur in a different order; values are combined positionally. "
+                "Call align_series() on one operand before arithmetic to make "
+                "the mapping explicit.",
+                SeriesAlignmentWarning,
+                stacklevel=2,
+            )
+
+    @staticmethod
+    def _validate_series_alignment_criteria(
+        other: object,
+        names: bool | Sequence[str],
+        tags: bool | Sequence[str],
+    ) -> None:
+        """Validate align_series() criteria and operand type."""
+        if bool(names) == bool(tags):
+            raise ValueError("align_series() requires exactly one of names or tags.")
+        if not isinstance(other, Dataset):
+            raise TypeError("align_series() requires a Dataset operand.")
+
+    def _tags_for_columns(self, columns: list[str]) -> SeriesTags:
+        """Return detached series tags for the named columns."""
+        return {
+            name: deepcopy(self.series_tags[name])
+            for name in columns
+            if name in self.series_tags
+        }
+
+    @staticmethod
+    def _match_series_alignment_by_names(
+        names: bool | Sequence[str],
+        source_columns: list[str],
+        target_columns: list[str],
+    ) -> tuple[dict[str, str], list[str]]:
+        """Build the target-to-source mapping for name-based alignment."""
+        if isinstance(names, bool):
+            requested = list(target_columns)
+        else:
+            if isinstance(names, str):
+                raise TypeError("names must be a bool or a sequence of names.")
+            requested = list(names)
+            if len(set(requested)) != len(requested):
+                raise ValueError("names must not contain duplicates.")
+            unknown_target = [name for name in requested if name not in target_columns]
+            if unknown_target:
+                raise ValueError(
+                    f"Names not found in target dataset: {unknown_target}."
+                )
+        unknown_source = [name for name in requested if name not in source_columns]
+        if unknown_source:
+            raise ValueError(f"Names not found in source dataset: {unknown_source}.")
+        target_order = [name for name in target_columns if name in requested]
+        return {name: name for name in target_order}, target_order
+
+    def _match_series_alignment_by_tags(
+        self,
+        other: Self,
+        tags: bool | Sequence[str],
+        source_columns: list[str],
+        target_columns: list[str],
+    ) -> tuple[dict[str, str], list[str]]:
+        """Build the target-to-source mapping for tag-based alignment."""
+        source_tags = self._tags_for_columns(source_columns)
+        target_tags = other._tags_for_columns(target_columns)
+        explicit_keys = None if isinstance(tags, bool) else list(tags)
+        mapping = meta.match_series_by_tags(
+            source_tags,
+            target_tags,
+            keys=explicit_keys,
+        )
+        target_order = [name for name in target_columns if name in mapping]
+        unused = set(source_columns) - set(mapping.values())
+        if unused:
+            raise ValueError(f"Source series have no target match: {sorted(unused)}.")
+        return mapping, target_order
+
+    def _apply_series_alignment(
+        self,
+        out: Self,
+        mapping: dict[str, str],
+        target_order: list[str],
+    ) -> None:
+        """Apply a target-to-source mapping to a copied Dataset."""
+        source_order = [mapping[name] for name in target_order]
+        missing_tags = [name for name in source_order if name not in out.tags["series"]]
+        if missing_tags:
+            raise ValueError(f"Tags missing for source series: {missing_tags}.")
+
+        date_columns = self._columns(ncs.datetime(), sort=False)
+        expressions = [nw.col(name) for name in date_columns]
+        expressions.extend(
+            nw.col(mapping[target_name]).alias(target_name)
+            for target_name in target_order
+        )
+        out.data = nw.from_native(out.data).select(expressions).to_native()
+
+        reordered = meta.reorder_series_tags(
+            out.tags["series"],
+            source_order,
+            strict=False,
+        )
+        out.tags["series"] = {
+            target_name: {
+                **deepcopy(reordered[mapping[target_name]]),
+                "name": target_name,
+            }
+            for target_name in target_order
+        }
+
+    def align_series(
+        self,
+        other: Self,
+        *,
+        names: bool | Sequence[str] = False,
+        tags: bool | Sequence[str] = False,
+        new_name: str = "",
+    ) -> Self:
+        """Return a copy of self with series aligned to other.
+
+        ``other`` is the target, so the returned Dataset has target series
+        names in target physical order. Exactly one of ``names`` or ``tags``
+        must be provided. ``names=True`` matches every target name; a sequence
+        restricts the result to those names. ``tags=True`` uses comparison
+        keys; a sequence uses only those keys.
+
+        This aligns series only. Dates, row order and temporal keys are left
+        unchanged.
+
+        Args:
+            other: Target Dataset.
+            names: Match by identical series names.
+            tags: Match by series tags.
+            new_name: Optional name for the returned Dataset.
+
+        Returns:
+            Self: A new Dataset aligned to ``other``.
+
+        Raises:
+            TypeError: If ``other`` is not a Dataset.
+            ValueError: If criteria are missing, ambiguous or incomplete.
+        """
+        self._validate_series_alignment_criteria(other, names, tags)
+
+        value_selector = ncs.numeric() | ncs.boolean()
+        source_columns = self._columns(value_selector, sort=False)
+        target_columns = other._columns(value_selector, sort=False)
+
+        if names:
+            mapping, target_order = self._match_series_alignment_by_names(
+                names,
+                source_columns,
+                target_columns,
+            )
+        else:
+            mapping, target_order = self._match_series_alignment_by_tags(
+                other,
+                tags,
+                source_columns,
+                target_columns,
+            )
+
+        out = self.copy(new_name or f"{self.name}.aligned_to({other.name})")
+        self._apply_series_alignment(out, mapping, target_order)
+        return out
+
     @no_type_check
     def math(
         self,
@@ -1429,7 +1671,7 @@ class Dataset:
             Self:  A new dataset with the result, derived from the inputs and the function applied.
             If 'other' is not recognized, the 'NotImplemented' Singleton is returned so that Python can invoke  '__r<method>__' of other class.
         """
-        num_cols = self.numeric_columns
+        num_cols = self._columns(ncs.numeric() | ncs.boolean(), sort=False)
         out = self.copy()
 
         if isinstance(other, Dataset):
@@ -1440,7 +1682,11 @@ class Dataset:
             # ValueError: operands could not be broadcast together with shapes (0,0) (4,3)
             # observed here for 'test_algebra_expression_with_multiple_dataset' -->
             # print(f"DATASET.math({func.__name__})\n=======\n{str(self)=} \n---\n{str(other)=}\n=======")
-            result = func(self.numeric_array(), other.numeric_array())
+            other_cols = other._columns(ncs.numeric() | ncs.boolean(), sort=False)
+            self._warn_if_series_misaligned(other, num_cols, other_cols)
+            if set(other_cols) == set(num_cols):
+                other_cols = num_cols
+            result = func(self.numeric_array(num_cols), other.numeric_array(other_cols))
             out[num_cols] = result
             if isinstance(self.as_of_utc, datetime) and isinstance(
                 other.as_of_utc, datetime
@@ -1455,13 +1701,13 @@ class Dataset:
 
         elif other is None:
             logger.debug(f"DATASET {self.name}: .math({self.name}.{func.__name__}).")
-            result = func(self.numeric_array())
+            result = func(self.numeric_array(num_cols))
             out[num_cols] = result
             other_name = ""
 
         elif is_df_like(other):
-            other = nw.from_native(other).select(num_cols).to_numpy()
-            out[num_cols] = func(self.numeric_array(), other)
+            other_array = _numeric_array(other, num_cols)
+            out[num_cols] = func(self.numeric_array(num_cols), other_array)
             other_name = "df"
 
         # TODO: Add coverage elif isinstance(other, pd.Series):
@@ -1471,7 +1717,7 @@ class Dataset:
             )
 
         elif isinstance(other, int | float):
-            result = func(self.numeric_array(), other)
+            result = func(self.numeric_array(num_cols), other)
             out[num_cols] = result
             other_name = str(other)
 
@@ -1486,7 +1732,7 @@ class Dataset:
                 other.shape[0] == len(self.data)
                 or other.shape[0] == len(self.data.columns)
             ):
-                out[num_cols] = func(self.numeric_array(), other)
+                out[num_cols] = func(self.numeric_array(num_cols), other)
             else:
                 raise ValueError(
                     f"Incompatible shapes for element-wise {func.__name__}"
@@ -1918,7 +2164,8 @@ class Dataset:
         TO DO: Add parameter to ensure/alter sampling frequency before calculating.
         """
         n = stop - start + 1
-        numbers = self.numeric_array()
+        num_cols = self._columns(ncs.numeric() | ncs.boolean(), sort=False)
+        numbers = self.numeric_array(num_cols)
         rows, columns = numbers.shape
 
         r = np.array(range(rows))
@@ -1935,7 +2182,7 @@ class Dataset:
 
         averages = diffs / n
         out = self.copy(f"{self.name}.mov_avg({start},{stop})")
-        out[self.numeric_columns] = averages[0:rows, :]
+        out[num_cols] = averages[0:rows, :]
 
         # how to handle nans? choice between multiple strategies;
         # ... + choice whether to distinguish between beginning/end/middle?
