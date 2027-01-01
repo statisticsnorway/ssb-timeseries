@@ -1,5 +1,5 @@
-nox==2026.10.20
+nox==2026.12.24
 # pipx's shared environment requires pip >= 26.2.2.
-pip==26.3
+pip==26.3.1
 nox-poetry==1.2.0
-poetry==2.5.2
+poetry==2.5.4
